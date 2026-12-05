@@ -79,6 +79,12 @@ sync_profile() {
     slug="${m%/memory}"; slug="${slug##*/}"
     link_memory "$dir" "$slug"
   done
+  # memory dirs Claude made only inside this profile: fold them into the shared store too
+  for m in "$dir"/projects/*/memory; do
+    [ -d "$m" ] && [ ! -L "$m" ] || continue
+    slug="${m%/memory}"; slug="${slug##*/}"
+    link_memory "$dir" "$slug"
+  done
   seed_json "$dir"
   : > "$dir/.ccx-synced"
 }

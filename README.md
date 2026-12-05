@@ -17,7 +17,7 @@ Switching with /login swaps the one login every running session shares, so the o
 An alias per account works, but each config dir then has its own CLAUDE.md, hooks, skills, settings, MCP servers and memory, and they drift apart.
 ccx gives each account a dir under `~/.claude-profiles/` with its own credential slot (`CLAUDE_SECURESTORAGE_CONFIG_DIR` kept equal to the config dir) and its own sessions and history.
 Everything else is symlinked to `~/.claude`, MCP servers are copied from `~/.claude.json`, and auto-memory points at the one `~/.claude/projects/<repo>/memory` store.
-It never reads or prints a token. `test/run.sh` runs 49 checks in a throwaway HOME against a fake claude.
+It never reads or prints a token. `test/run.sh` runs 50 checks in a throwaway HOME against a fake claude.
 
 Apache-2.0. Reusing it? Keep the NOTICE: credit kilazi/ccx.
 

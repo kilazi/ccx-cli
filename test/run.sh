@@ -93,6 +93,9 @@ ok "new shared dir auto-linked"         '[ -L "$P/a1/brain" ]'
 mkdir -p "$P/a2/projects/-new/memory"; echo m > "$P/a2/projects/-new/memory/n.md"
 ccx _link-memory a2 -new
 ok "private memory folded into shared"  '[ -L "$P/a2/projects/-new/memory" ] && [ -f "$HOME/.claude/projects/-new/memory/n.md" ]'
+mkdir -p "$P/a1/projects/-only-here/memory"; echo o > "$P/a1/projects/-only-here/memory/o.md"
+ccx doctor --fix >/dev/null 2>&1
+ok "doctor --fix folds profile-only memory" '[ -L "$P/a1/projects/-only-here/memory" ] && [ -f "$HOME/.claude/projects/-only-here/memory/o.md" ]'
 # broken link detection
 ln -s "$HOME/.claude/gone" "$P/a2/gone"
 out="$(ccx doctor 2>&1)"

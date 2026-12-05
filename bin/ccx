@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# ccx - deterministic Claude Code account switcher (one CLAUDE_CONFIG_DIR + one credential slot per account).
+# bash 3.2+ (stock macOS) and Linux. No runtime deps beyond coreutils; python3 only to seed/merge .claude.json.
+# Never prints tokens: it only asks the Keychain / credentials file whether an item EXISTS.
+set -u
+
+CCX_VERSION=1.0.0
+CCX_HOME="${CCX_HOME:-$HOME/.ccx}"
+PROFILES="${CCX_PROFILES_DIR:-$HOME/.claude-profiles}"
+BASE="${CCX_BASE:-$HOME/.claude}"
+BASE_JSON="${CCX_BASE_JSON:-$HOME/.claude.json}"
+ACTIVE_FILE="$CCX_HOME/active"
+
+# Claude Code's own per-config-dir state. Everything else in ~/.claude is shared via symlink.
+PER_PROFILE=".credentials.json .claude.json .last-cleanup .last-update-result.json .ccx-synced projects history.jsonl
+sessions session-env shell-snapshots file-history todos statsig debug telemetry cache paste-cache ide stats-cache.json
+backups jobs plans tasks daemon daemon.lock daemon.log daemon.status.json daemon-auth-cooldown daemon-auth-status.json
+scheduled_tasks.lock mcp-needs-auth-cache.json"
+# Keys of ~/.claude.json that belong to one login and must not be copied into another profile.
+DROP_KEYS="oauthAccount userID anonymousId machineID hasAvailableSubscription subscriptionNoticeCount claudeCodeFirstTokenDate"
+
+die() { echo "ccx: $*" >&2; exit 1; }
+is_per_profile() { case " $(echo $PER_PROFILE) " in *" $1 "*) return 0;; esac; return 1; }
+skip_name() { case "$1" in *.bak|*.bak-*|*.bak.*|*.bak[0-9]*|*-bak-*|*.tgz) return 0;; esac; return 1; }
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] && [ "$1" != default ]; }
+pdir() { echo "$PROFILES/$1"; }
+
+sha8() {
+  if command -v shasum >/dev/null 2>&1; then printf %s "$1" | shasum -a 256 | cut -c1-8
+  else printf %s "$1" | sha256sum | cut -c1-8; fi
+}
+# Keychain service name Claude Code uses when CLAUDE_SECURESTORAGE_CONFIG_DIR=<dir>:
+# "Claude Code-credentials-" + sha256(dir).hex[0:8], account = $USER.
+kc_service() { echo "Claude Code-credentials-$(sha8 "$1")"; }
+
+real_claude() {
+  if [ -n "${CCX_REAL_CLAUDE:-}" ]; then echo "$CCX_REAL_CLAUDE"; return; fi
+  local IFS=: d
+  for d in $PATH; do
+    [ -n "$d" ] || continue
+    [ "$d" = "$CCX_HOME/bin" ] && continue
+    if [ -x "$d/claude" ] && ! grep -q 'ccx-shim' "$d/claude" 2>/dev/null; then echo "$d/claude"; return; fi
+  done
+  for d in "$HOME/.local/bin/claude" /opt/homebrew/bin/claude /usr/local/bin/claude /usr/bin/claude; do
+    [ -x "$d" ] && ! grep -q 'ccx-shim' "$d" 2>/dev/null && { echo "$d"; return; }
+  done
+  return 1
+}
+
+active_name() { local a=""; [ -r "$ACTIVE_FILE" ] && read -r a < "$ACTIVE_FILE"; echo "${a:-default}"; }
+
+# Symlink every shared top-level item of $BASE into the profile; link each project's memory dir back to $BASE.
+sync_profile() {
+  local name="$1" dir; dir="$(pdir "$name")"
+  [ -d "$dir" ] || die "no profile '$name'"
+  local item base_name
+  for item in "$BASE"/* "$BASE"/.[!.]*; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    base_name="${item##*/}"
+    is_per_profile "$base_name" && continue
+    skip_name "$base_name" && continue
+    if [ -L "$dir/$base_name" ]; then
+      [ "$(readlink "$dir/$base_name")" = "$item" ] && continue
+      rm -f "$dir/$base_name"
+    elif [ -e "$dir/$base_name" ]; then
+      echo "ccx: $name/$base_name is a real file/dir, left alone (doctor reports it)" >&2; continue
+    fi
+    ln -s "$item" "$dir/$base_name"
+  done
+  # drop links whose source vanished
+  for item in "$dir"/* "$dir"/.[!.]*; do
+    [ -L "$item" ] || continue
+    case "$(readlink "$item")" in "$BASE"/*) [ -e "$item" ] || rm -f "$item";; esac
+  done
+  mkdir -p "$dir/projects"
+  local m slug
+  for m in "$BASE"/projects/*/memory; do
+    [ -d "$m" ] || continue
+    slug="${m%/memory}"; slug="${slug##*/}"
+    link_memory "$dir" "$slug"
+  done
+  seed_json "$dir"
+  : > "$dir/.ccx-synced"
+}
+
+link_memory() {
+  local dir="$1" slug="$2" link
+  link="$dir/projects/$slug/memory"
+  [ -L "$link" ] && return 0
+  if [ -d "$link" ]; then
+    # Claude created a real memory dir before ccx linked it: fold its files into the shared one, never overwrite.
+    mkdir -p "$BASE/projects/$slug/memory"
+    local f; for f in "$link"/* "$link"/.[!.]*; do
+      [ -e "$f" ] || continue
+      [ -e "$BASE/projects/$slug/memory/${f##*/}" ] || mv "$f" "$BASE/projects/$slug/memory/"
+    done
+    rmdir "$link" 2>/dev/null || { echo "ccx: $link kept (name clash), see doctor" >&2; return 0; }
+  fi
+  mkdir -p "$BASE/projects/$slug/memory" "$dir/projects/$slug"
+  ln -s "$BASE/projects/$slug/memory" "$link"
+}
+
+# Seed <profile>/.claude.json from ~/.claude.json (MCP servers, trusted folders, onboarding flags) minus login keys;
+# on later syncs only merge mcpServers + per-folder trust so every account sees the same tools.
+seed_json() {
+  local dir="$1"
+  [ -f "$BASE_JSON" ] || return 0
+  command -v python3 >/dev/null 2>&1 || { echo "ccx: python3 missing, .claude.json not seeded" >&2; return 0; }
+  python3 - "$BASE_JSON" "$dir/.claude.json" "$DROP_KEYS" <<'PY'
+import json, os, sys
+src, dst, drop = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
+base = json.load(open(src))
+cache = lambda k: k.startswith("cached") or k.endswith("Cache") or k.endswith("CacheSlots")
+if os.path.exists(dst):
+    cur = json.load(open(dst))
+    changed = False
+    if cur.get("mcpServers") != base.get("mcpServers", {}):
+        cur["mcpServers"] = base.get("mcpServers", {}); changed = True
+    projs = cur.setdefault("projects", {})
+    for path, p in base.get("projects", {}).items():
+        q = projs.setdefault(path, {})
+        for k in ("hasTrustDialogAccepted", "hasCompletedProjectOnboarding", "allowedTools", "mcpServers",
+                  "enabledMcpjsonServers", "disabledMcpjsonServers"):
+            if k in p and k not in q:
+                q[k] = p[k]; changed = True
+    if not changed:
+        sys.exit(0)
+else:
+    cur = {k: v for k, v in base.items() if k not in drop and not cache(k)}
+    cur["projects"] = {path: {k: p[k] for k in ("hasTrustDialogAccepted", "hasCompletedProjectOnboarding",
+                       "allowedTools", "mcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers") if k in p}
+                       for path, p in base.get("projects", {}).items()}
+tmp = dst + ".ccx-tmp"
+with open(tmp, "w") as f:
+    json.dump(cur, f, indent=2, sort_keys=True)
+os.chmod(tmp, 0o600)
+os.replace(tmp, dst)
+PY
+}
+
+profile_env() { local dir; dir="$(pdir "$1")"; printf 'CLAUDE_CONFIG_DIR=%s\nCLAUDE_SECURESTORAGE_CONFIG_DIR=%s\n' "$dir" "$dir"; }
+
+# loggedIn|email|plan for a profile, straight from `claude auth status --json` (never guessed).
+auth_line() {
+  local name="$1" out rc dir
+  local rc_bin; rc_bin="$(real_claude)" || { echo "?|claude not found|"; return; }
+  if [ "$name" = default ]; then
+    out="$(env -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR "$rc_bin" auth status --json 2>/dev/null)"
+  else
+    dir="$(pdir "$name")"
+    out="$(CLAUDE_CONFIG_DIR="$dir" CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir" "$rc_bin" auth status --json 2>/dev/null)"
+  fi
+  local li em pl
+  li="$(printf %s "$out" | grep -o '"loggedIn": *[a-z]*' | head -1 | sed 's/.*: *//')"
+  em="$(printf %s "$out" | grep -o '"email": *"[^"]*"' | head -1 | sed 's/.*: *"//; s/"$//')"
+  pl="$(printf %s "$out" | grep -o '"subscriptionType": *"[^"]*"' | head -1 | sed 's/.*: *"//; s/"$//')"
+  echo "${li:-?}|${em:-}|${pl:-}"
+}
+
+profile_names() { local d; for d in "$PROFILES"/*/; do [ -d "$d" ] && { d="${d%/}"; echo "${d##*/}"; }; done | LC_ALL=C sort; }
+
+cmd_add() {
+  local name="${1:-}" nologin=0; [ "${2:-}" = "--no-login" ] && nologin=1
+  valid_name "$name" || die "usage: ccx add <name> [--no-login]   (name: a-z 0-9 _ -, not 'default')"
+  local dir; dir="$(pdir "$name")"
+  mkdir -p "$dir"; chmod 700 "$dir"
+  sync_profile "$name"
+  echo "profile $name -> $dir"
+  echo "keychain slot: $(kc_service "$dir")"
+  [ $nologin = 1 ] && return 0
+  local li; li="$(auth_line "$name" | cut -d'|' -f1)"
+  if [ "$li" = true ]; then echo "already logged in: $(auth_line "$name" | cut -d'|' -f2-)"; return 0; fi
+  echo "Opening the Claude login in your browser. Pick the account for '$name' there."
+  CLAUDE_CONFIG_DIR="$dir" CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir" "$(real_claude)" auth login --claudeai || die "login failed for $name"
+  echo "$name: $(auth_line "$name" | tr '|' ' ')"
+}
+
+# email|plan from the profile's own .claude.json (written by Claude at login). Instant; `ccx ls --live` asks claude.
+cfg_line() {
+  local f; if [ "$1" = default ]; then f="$BASE_JSON"; else f="$(pdir "$1")/.claude.json"; fi
+  [ -f "$f" ] || { echo "|"; return; }
+  python3 - "$f" <<'PY' 2>/dev/null || echo "|"
+import json, sys
+a = json.load(open(sys.argv[1])).get("oauthAccount") or {}
+tier = (a.get("organizationRateLimitTier") or "").replace("default_claude_", "")
+print("%s|%s" % (a.get("emailAddress", ""), tier or a.get("organizationType", "")))
+PY
+}
+
+cmd_ls() {
+  local live=0; [ "${1:-}" = --live ] && live=1
+  local act; act="$(active_name)"
+  local n line mark li em pl
+  for n in default $(profile_names); do
+    if [ $live = 1 ]; then
+      line="$(auth_line "$n")"; li="${line%%|*}"; line="${line#*|}"
+    else
+      line="$(cfg_line "$n")"; li=false; [ -n "${line%%|*}" ] && li=true
+    fi
+    em="${line%%|*}"; pl="${line#*|}"
+    mark=" "; [ "$n" = "$act" ] && mark="*"
+    if [ "$li" = true ]; then printf '%s %-10s %-34s %s\n' "$mark" "$n" "$em" "$pl"
+    else printf '%s %-10s %-34s %s\n' "$mark" "$n" "(not logged in)" ""; fi
+  done
+  echo "(* = default for new launches; change with: ccx use <name>)"
+  [ $live = 1 ] || echo "(from each profile's .claude.json; --live asks claude auth status, ~5 s per profile)"
+}
+
+cmd_use() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: ccx use <name|default>"
+  if [ "$name" != default ]; then [ -d "$(pdir "$name")" ] || die "no profile '$name' (ccx add $name)"; fi
+  mkdir -p "$CCX_HOME"
+  printf '%s\n' "$name" > "$ACTIVE_FILE.tmp" && mv "$ACTIVE_FILE.tmp" "$ACTIVE_FILE"
+  echo "default for new launches: $name (running sessions untouched)"
+}
+
+cmd_run() {
+  local name="${1:-}"; [ -n "$name" ] || die "usage: ccx run <name|default> [claude args]"; shift
+  local rc; rc="$(real_claude)" || die "real claude not found"
+  if [ "$name" = default ]; then exec env -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR -u CCX_PROFILE "$rc" "$@"; fi
+  local dir; dir="$(pdir "$name")"; [ -d "$dir" ] || die "no profile '$name'"
+  # same path as every other launch: the shim sets the dirs, syncs, and points auto-memory at the shared store
+  local shim; shim="$(cd "$(dirname "$0")" && pwd)/claude"
+  if [ -x "$shim" ] && grep -q ccx-shim "$shim"; then CCX_PROFILE="$name" exec "$shim" "$@"; fi
+  CCX_PROFILE="$name" CLAUDE_CONFIG_DIR="$dir" CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir" exec "$rc" "$@"
+}
+
+# Scripts hooks run (settings.json commands + everything in hooks/) that read per-account state from ~/.claude.
+hook_scripts() {
+  { ls "$BASE"/hooks/* 2>/dev/null
+    grep -o '"command": *"[^"]*"' "$BASE/settings.json" 2>/dev/null | sed 's/.*: *"//; s/"$//' | tr ' ' '\n' | grep '^/' ; } |
+    while read -r f; do [ -f "$f" ] && ! skip_name "${f##*/}" && case "$f" in *.py|*.sh|*.js|*.mjs|*.bash) true;; *) false;; esac && echo "$f"; done | LC_ALL=C sort -u
+}
+HARDCODE_RE='(\.claude/(projects|history\.jsonl|sessions|session-env|shell-snapshots|todos|file-history)|\.claude\.json)'
+
+cmd_doctor() {
+  local fix=0; [ "${1:-}" = "--fix" ] && fix=1
+  local bad=0 rc ver
+  rc="$(real_claude)" || { echo "FAIL real claude not found on PATH"; return 1; }
+  ver="$("$rc" --version 2>/dev/null | head -1)"
+  echo "claude: $rc ($ver)"
+  local bin; bin="$rc"; while [ -L "$bin" ]; do local t; t="$(readlink "$bin")"; case "$t" in /*) bin="$t";; *) bin="$(dirname "$bin")/$t";; esac; done
+  if LC_ALL=C grep -q -a -F CLAUDE_SECURESTORAGE_CONFIG_DIR "$bin" 2>/dev/null; then echo "ok   CLAUDE_SECURESTORAGE_CONFIG_DIR supported"
+  elif LC_ALL=C grep -q -a -F CLAUDE_CONFIG_DIR "$bin" 2>/dev/null; then echo "warn CLAUDE_SECURESTORAGE_CONFIG_DIR not in this build (CLAUDE_CONFIG_DIR alone still isolates)"
+  else echo "warn could not inspect $bin for env support"; fi
+  local shim_on=0; [ "$(command -v claude)" = "$CCX_HOME/bin/claude" ] && shim_on=1
+  [ $shim_on = 1 ] && echo "ok   shim first on PATH ($CCX_HOME/bin/claude)" || echo "warn shim not first on PATH (got $(command -v claude)); add $CCX_HOME/bin to PATH"
+  local act; act="$(active_name)"
+  if [ "$act" != default ] && [ ! -d "$(pdir "$act")" ]; then echo "FAIL active '$act' has no profile dir"; bad=1; else echo "ok   active: $act"; fi
+  local n dir svc emails=""
+  for n in $(profile_names); do
+    dir="$(pdir "$n")"
+    [ $fix = 1 ] && sync_profile "$n"
+    if [ "$(uname)" = Darwin ]; then
+      svc="$(kc_service "$dir")"
+      if security find-generic-password -s "$svc" -a "${USER:-$(id -un)}" >/dev/null 2>&1; then echo "ok   $n keychain item '$svc' exists"
+      else echo "todo $n keychain item '$svc' missing"; fi
+    else
+      if [ -s "$dir/.credentials.json" ]; then
+        echo "ok   $n credentials file"; [ "$(stat -c %a "$dir/.credentials.json")" = 600 ] || echo "warn $n .credentials.json not mode 600"
+      else echo "todo $n .credentials.json missing (not logged in)"; fi
+    fi
+    local l; for l in "$dir"/* "$dir"/.[!.]*; do
+      [ -L "$l" ] && [ ! -e "$l" ] && { echo "FAIL $n broken symlink ${l##*/}"; bad=1; }
+    done
+    local item; for item in "$BASE"/* "$BASE"/.[!.]*; do
+      [ -e "$item" ] || continue; local b="${item##*/}"
+      is_per_profile "$b" && { [ -L "$dir/$b" ] && { echo "FAIL $n/$b is shared but must be per-account"; bad=1; }; continue; }
+      skip_name "$b" && continue
+      [ -L "$dir/$b" ] || { [ -e "$dir/$b" ] && echo "warn $n/$b is a real copy, not linked" || echo "warn $n/$b not linked yet (ccx doctor --fix)"; }
+    done
+    local m; for m in "$dir"/projects/*/memory; do [ -d "$m" ] && [ ! -L "$m" ] && echo "warn $n ${m#$dir/} is a private memory dir (ccx doctor --fix folds it in)"; done
+    local al em; al="$(auth_line "$n")"; em="$(echo "$al" | cut -d'|' -f2)"
+    if [ "${al%%|*}" = true ]; then echo "ok   $n logged in: $em $(echo "$al" | cut -d'|' -f3)"
+    else echo "todo $n not logged in (ccx add $n)"; fi
+    if [ -n "$em" ]; then case " $emails " in *" $em "*) echo "warn $n uses $em, same account as another profile";; esac; emails="$emails $em"; fi
+  done
+  echo "hooks reading per-account state from a hard-coded ~/.claude path (they see only the default account's data):"
+  local f hits=0
+  while read -r f; do
+    [ -n "$f" ] || continue
+    # only lines that actually open/scan a path (expanduser, Path.home, $HOME, ~/, glob, open), not text regexes
+    if grep -E "$HARDCODE_RE" "$f" 2>/dev/null | grep -E 'expanduser|Path\.home|home\(\)|\$HOME|HOME[,)]|glob|open\(' | grep -q .; then
+      grep -q -E 'CLAUDE_CONFIG_DIR|claude-profiles' "$f" && continue
+      echo "  $f"; hits=$((hits+1))
+    fi
+  done < <(hook_scripts)
+  [ $hits = 0 ] && echo "  none"
+  return $bad
+}
+
+# Deterministic spread: ccx pick <a1,a2,a3|auto> <key>. Numeric key -> key % n, else cksum of the key.
+cmd_pick() {
+  local want="${1:-}" key="${2:-}" pool n i
+  [ -n "$want" ] && [ -n "$key" ] || die "usage: ccx pick <a1,a2,...|auto> <key>"
+  if [ "$want" = auto ]; then pool="$(profile_names | tr '\n' ' ')"; else pool="$(echo "$want" | tr ',' ' ')"; fi
+  set -- $pool; n=$#; [ $n -gt 0 ] || { echo default; return; }
+  if [[ "$key" =~ ^[0-9]+$ ]]; then i=$(( 10#$key % n )); else i=$(( $(printf %s "$key" | cksum | cut -d' ' -f1) % n )); fi
+  shift $i; echo "$1"
+}
+
+cmd_env() { local n="${1:-$(active_name)}"; [ "$n" = default ] && { echo "unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR"; return; }
+  [ -d "$(pdir "$n")" ] || die "no profile '$n'"; profile_env "$n" | sed 's/^/export /'; }
+
+case "${1:-help}" in
+  add) shift; cmd_add "$@";;
+  ls|list) shift; cmd_ls "$@";;
+  use) shift; cmd_use "$@";;
+  run) shift; cmd_run "$@";;
+  doctor) shift; cmd_doctor "$@";;
+  sync) shift; if [ -n "${1:-}" ]; then sync_profile "$1"; else for n in $(profile_names); do sync_profile "$n"; done; fi;;
+  env) shift; cmd_env "$@";;
+  current|active) active_name;;
+  pick) shift; cmd_pick "$@";;
+  slot) shift; [ -n "${1:-}" ] || die "usage: ccx slot <name>"; kc_service "$(pdir "$1")";;
+  _link-memory) shift; link_memory "$(pdir "$1")" "$2";;
+  version|--version) echo "ccx $CCX_VERSION";;
+  help|-h|--help) sed -n '2,4p' "$0"; cat <<'EOF'
+  ccx add <name> [--no-login]   create ~/.claude-profiles/<name>, share ~/.claude assets, log in (browser)
+  ccx ls [--live]               profiles with email + plan (.claude.json; --live = claude auth status)
+  ccx use <name|default>        default account for NEW launches (writes ~/.ccx/active)
+  ccx run <name|default> [args] launch claude once under that account
+  ccx doctor [--fix]            version support, credential slot per profile, symlinks, hard-coded hooks
+  ccx sync [name]               relink shared assets + memory, merge MCP servers
+  ccx env [name]                export lines for that account (tmux / scripts)
+  ccx slot <name>               Keychain service name of that profile
+  ccx pick <a1,a2|auto> <key>   deterministic account for a worker key (tmux: -e CCX_PROFILE=$(ccx pick auto $id))
+Precedence in the `claude` shim: CCX_PROFILE > CLAUDE_CONFIG_DIR > ~/.ccx/active > default (~/.claude).
+EOF
+  ;;
+  *) die "unknown command '$1' (ccx help)";;
+esac

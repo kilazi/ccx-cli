@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# ccx-shim: picks the Claude account for this launch, then execs the real claude. Running sessions are never touched.
+# Precedence: CCX_PROFILE (explicit per launch) > CLAUDE_CONFIG_DIR already set > ~/.ccx/active > default ~/.claude.
+CCX_HOME="${CCX_HOME:-$HOME/.ccx}"
+PROFILES="${CCX_PROFILES_DIR:-$HOME/.claude-profiles}"
+BASE="${CCX_BASE:-$HOME/.claude}"
+CCX="$CCX_HOME/bin/ccx"
+
+real=""
+if [ -n "${CCX_REAL_CLAUDE:-}" ]; then real="$CCX_REAL_CLAUDE"
+else
+  IFS=: read -r -a _p <<< "$PATH"
+  for d in "${_p[@]}" "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin /usr/bin; do
+    [ -n "$d" ] && [ "$d" != "$CCX_HOME/bin" ] && [ -x "$d/claude" ] || continue
+    grep -q 'ccx-shim' "$d/claude" 2>/dev/null && continue
+    real="$d/claude"; break
+  done
+fi
+[ -n "$real" ] || { echo "ccx-shim: real claude not found on PATH" >&2; exit 127; }
+
+prof="${CCX_PROFILE:-}"
+if [ -z "$prof" ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ] && [ -r "$CCX_HOME/active" ]; then read -r prof < "$CCX_HOME/active"; fi
+
+if [ "$prof" = default ]; then
+  unset CLAUDE_CONFIG_DIR CLAUDE_SECURESTORAGE_CONFIG_DIR
+elif [ -n "$prof" ]; then
+  dir="$PROFILES/$prof"
+  [ -d "$dir" ] || { echo "ccx-shim: no profile '$prof' in $PROFILES (ccx add $prof)" >&2; exit 64; }
+  export CLAUDE_CONFIG_DIR="$dir" CLAUDE_SECURESTORAGE_CONFIG_DIR="$dir" CCX_PROFILE="$prof"
+  if [ -x "$CCX" ]; then
+    [ "$BASE" -nt "$dir/.ccx-synced" ] && "$CCX" sync "$prof" >/dev/null 2>&1
+  fi
+  # Point auto-memory at the shared ~/.claude store. A symlinked memory dir is refused by Claude (it resolves outside
+  # the allowed dirs), so pass the real path. Claude names it after the git root (main repo for worktrees), else cwd.
+  root="$(git -C "$PWD" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+  case "$root" in */.git) root="${root%/.git}";; *) root="$PWD";; esac
+  mem="$BASE/projects/$(printf %s "$root" | sed 's/[^A-Za-z0-9]/-/g')/memory"
+  inject=1
+  case "${1:-}" in agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade|-v|--version|-h|--help) inject=0;; esac
+  for a in "$@"; do case "$a" in --settings|--settings=*) inject=0;; esac; done
+  if [ $inject = 1 ]; then
+    mkdir -p "$mem" 2>/dev/null
+    esc="$(printf %s "$mem" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    set -- --settings "{\"autoMemoryDirectory\":\"$esc\"}" "$@"
+  fi
+elif [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  export CLAUDE_SECURESTORAGE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"   # keep the credential slot paired with the config dir
+fi
+exec "$real" "$@"

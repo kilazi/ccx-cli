@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Install ccx: links bin/ccx and the `claude` shim into ~/.ccx/bin and puts that dir first on PATH (zsh + bash).
 #   from a checkout:  ./install.sh
-#   one line:         curl -fsSL https://raw.githubusercontent.com/kilazi/ccx/main/install.sh | bash
+#   one line:         curl -fsSL https://raw.githubusercontent.com/kilazi/ccx-cli/main/install.sh | bash
 # When run without a checkout next to it, it clones $CCX_REPO into ~/.ccx/src (or updates it).
 # Idempotent: running it again changes nothing. macOS and Linux.
 set -eu
 CCX_HOME="${CCX_HOME:-$HOME/.ccx}"
-CCX_REPO="${CCX_REPO:-https://github.com/kilazi/ccx}"
+CCX_REPO="${CCX_REPO:-https://github.com/kilazi/ccx-cli}"
 SRC=""
 case "${BASH_SOURCE[0]:-}" in
   ""|bash|-bash|/dev/*|/proc/*) ;;

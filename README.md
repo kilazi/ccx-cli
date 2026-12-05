@@ -4,7 +4,7 @@ Run several Claude subscriptions side by side in Claude Code, each with its own 
 ![ccx ls and ccx run with two made-up accounts](docs/ccx.png)
 
 ```
-curl -fsSL https://raw.githubusercontent.com/kilazi/ccx/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/kilazi/ccx-cli/main/install.sh | bash
 ```
 
 Open a new shell, then `ccx add work` (opens the browser login for that account; repeat per account).
@@ -19,6 +19,6 @@ ccx gives each account a dir under `~/.claude-profiles/` with its own credential
 Everything else is symlinked to `~/.claude`, MCP servers are copied from `~/.claude.json`, and auto-memory points at the one `~/.claude/projects/<repo>/memory` store.
 It never reads or prints a token. `test/run.sh` runs 50 checks in a throwaway HOME against a fake claude.
 
-Apache-2.0. Reusing it? Keep the NOTICE: credit kilazi/ccx.
+Apache-2.0. Reusing it? Keep the NOTICE: credit kilazi/ccx-cli.
 
-More: https://kilazi.com/wiki/ccx/ · by kilazi
+More: https://kilazi.com/wiki/ccx-cli/ · by kilazi
